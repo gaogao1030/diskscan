@@ -47,34 +47,35 @@ fn explain(vals: &BTreeMap<PathBuf, i128>, root: &Path, min: i128) -> Vec<(PathB
     out.sort_by_key(|(_, n, _)| std::cmp::Reverse(*n));
     out
 }
-pub fn run(s: &mut Scan) -> Cover {
+// The whole-drive walk. Runs before the other parts so they can reuse its directory sizes.
+pub fn measure(s: &mut Scan) {
+    s.tree = Some(walk::tree(&s.locs.drive, 256 * MB));
+}
+pub fn run(s: &Scan) -> Cover {
     let root = s.locs.drive.clone();
-    s.log(&format!(
-        "统计 {} 全盘占用，可能需要几分钟…",
-        root.display()
-    ));
-    let t = walk::tree(&root, 256 * MB);
+    let Some(t) = &s.tree else {
+        return Cover::default();
+    };
     let mut top: Vec<_> = t
         .sizes
         .iter()
         .filter(|(p, _)| p.parent() == Some(root.as_path()))
-        .map(|(p, n)| (p.clone(), *n))
+        .map(|(p, n)| (p.clone(), n.0))
         .collect();
     top.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
     // Remove what findings already explain: their folders and everything below them.
     let mut vals: BTreeMap<PathBuf, i128> = t
         .sizes
         .iter()
-        .map(|(p, n)| (p.clone(), *n as i128))
+        .map(|(p, n)| (p.clone(), n.0 as i128))
         .collect();
     let mut claimed: Vec<(PathBuf, u64)> = vec![];
     for f in &s.findings {
         for p in &f.paths {
-            let size =
-                t.sizes
-                    .get(p)
-                    .copied()
-                    .unwrap_or(if f.paths.len() == 1 { f.size } else { 0 });
+            let size = t
+                .get(p)
+                .map(|v| v.0)
+                .unwrap_or(if f.paths.len() == 1 { f.size } else { 0 });
             claimed.push((p.clone(), size))
         }
     }
@@ -100,7 +101,7 @@ pub fn run(s: &mut Scan) -> Cover {
         .take(s.opt.top)
         .collect();
     Cover {
-        scanned: t.sizes.get(&root).copied().unwrap_or(0),
+        scanned: t.get(&root).map_or(0, |v| v.0),
         top: top.into_iter().take(s.opt.top).collect(),
         unexplained,
         unreadable: t.unreadable,

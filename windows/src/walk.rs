@@ -126,48 +126,126 @@ pub fn walk(root: &Path, stamp: bool) -> Walk {
 
 #[derive(Default, Debug)]
 pub struct Tree {
-    pub sizes: BTreeMap<PathBuf, u64>,
+    // Size of each directory of at least `keep` bytes, and whether part of it was unreadable.
+    pub sizes: BTreeMap<PathBuf, (u64, bool)>,
     pub unreadable: u64,
 }
-// Sizes of every directory of at least `keep` bytes below root (root itself always included).
-pub fn tree(root: &Path, keep: u64) -> Tree {
-    fn go(p: &Path, keep: u64, t: &mut Tree, depth: u32) -> u64 {
-        let Ok(read) = fs::read_dir(p) else {
-            t.unreadable += 1;
-            return 0;
-        };
-        let mut total = 0;
-        for e in read {
-            let Ok(e) = e else {
-                t.unreadable += 1;
-                continue;
-            };
-            let Ok(m) = e.metadata() else {
-                t.unreadable += 1;
-                continue;
-            };
-            if linkish(&m) || cloud(&m) {
-                continue;
-            }
-            if m.is_dir() {
-                if depth < 200 {
-                    total += go(&e.path(), keep, t, depth + 1)
-                } else {
-                    t.unreadable += 1
-                }
-            } else {
-                total += m.len()
-            }
-        }
-        if total >= keep {
-            t.sizes.insert(p.to_owned(), total);
-        }
-        total
+impl Tree {
+    pub fn get(&self, p: &Path) -> Option<(u64, bool)> {
+        self.sizes.get(p).copied()
     }
-    let mut t = Tree::default();
-    let total = go(root, keep, &mut t, 0);
-    t.sizes.insert(root.to_owned(), total);
-    t
+}
+struct Node {
+    path: PathBuf,
+    parent: usize,
+    own: u64,
+    unreadable: bool,
+}
+struct Queue {
+    todo: Vec<usize>,
+    busy: usize,
+}
+// Sizes of every directory of at least `keep` bytes below root (root itself always included).
+// Directories are read by several threads at once: on cloud or cold disks each read waits on
+// storage, so the walk is latency bound rather than CPU bound.
+pub fn tree(root: &Path, keep: u64) -> Tree {
+    use std::sync::{Condvar, Mutex};
+    let nodes = Mutex::new(vec![Node {
+        path: root.to_owned(),
+        parent: usize::MAX,
+        own: 0,
+        unreadable: false,
+    }]);
+    let queue = Mutex::new(Queue {
+        todo: vec![0],
+        busy: 0,
+    });
+    let ready = Condvar::new();
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get() * 2)
+        .clamp(4, 32);
+    let work = || {
+        loop {
+            let idx = {
+                let mut q = queue.lock().unwrap();
+                loop {
+                    if let Some(i) = q.todo.pop() {
+                        q.busy += 1;
+                        break i;
+                    }
+                    if q.busy == 0 {
+                        ready.notify_all();
+                        return;
+                    }
+                    q = ready.wait(q).unwrap();
+                }
+            };
+            let path = nodes.lock().unwrap()[idx].path.clone();
+            let (mut own, mut bad, mut dirs) = (0u64, false, vec![]);
+            match fs::read_dir(&path) {
+                Err(_) => bad = true,
+                Ok(read) => {
+                    for e in read {
+                        let Ok((p, m)) = e.and_then(|e| e.metadata().map(|m| (e.path(), m))) else {
+                            bad = true;
+                            continue;
+                        };
+                        if linkish(&m) || cloud(&m) {
+                            continue;
+                        }
+                        if m.is_dir() {
+                            dirs.push(p)
+                        } else {
+                            own += m.len()
+                        }
+                    }
+                }
+            }
+            let added: Vec<usize> = {
+                let mut n = nodes.lock().unwrap();
+                n[idx].own = own;
+                n[idx].unreadable = bad;
+                dirs.into_iter()
+                    .map(|path| {
+                        n.push(Node {
+                            path,
+                            parent: idx,
+                            own: 0,
+                            unreadable: false,
+                        });
+                        n.len() - 1
+                    })
+                    .collect()
+            };
+            let mut q = queue.lock().unwrap();
+            q.todo.extend(added);
+            q.busy -= 1;
+            ready.notify_all();
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(work);
+        }
+    });
+    // Children always come after their parent, so one backward pass adds everything up.
+    let nodes = nodes.into_inner().unwrap();
+    let mut total: Vec<(u64, bool)> = nodes.iter().map(|n| (n.own, n.unreadable)).collect();
+    for i in (1..nodes.len()).rev() {
+        let (bytes, bad) = total[i];
+        let p = nodes[i].parent;
+        total[p].0 += bytes;
+        total[p].1 |= bad;
+    }
+    let unreadable = nodes.iter().filter(|n| n.unreadable).count() as u64;
+    let sizes = nodes
+        .into_iter()
+        .zip(total)
+        .enumerate()
+        .filter(|(i, (_, t))| *i == 0 || t.0 >= keep)
+        .map(|(_, (n, t))| (n.path, t))
+        .collect();
+    Tree { sizes, unreadable }
 }
 
 #[cfg(test)]
@@ -202,8 +280,27 @@ mod tests {
         fs::write(r.join("a/b/f"), vec![0u8; 300]).unwrap();
         fs::write(r.join("small"), vec![0u8; 10]).unwrap();
         let tr = tree(r, 100);
-        assert_eq!(tr.sizes[&r.join("a")], 300);
-        assert_eq!(tr.sizes[&r.join("a/b")], 300);
-        assert_eq!(tr.sizes[r], 310);
+        assert_eq!(tr.get(&r.join("a")), Some((300, false)));
+        assert_eq!(tr.get(&r.join("a/b")), Some((300, false)));
+        assert_eq!(tr.get(r), Some((310, false)));
+    }
+    #[test]
+    fn parallel_tree_matches_a_plain_walk() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        for i in 0..40 {
+            let d = r
+                .join(format!("d{}", i % 7))
+                .join(format!("e{i}"))
+                .join("f");
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("x"), vec![0u8; 100 + i]).unwrap();
+        }
+        let tr = tree(r, 0);
+        assert_eq!(tr.get(r).unwrap().0, walk(r, false).bytes);
+        for i in 0..7 {
+            let d = r.join(format!("d{i}"));
+            assert_eq!(tr.get(&d).unwrap().0, walk(&d, false).bytes);
+        }
     }
 }

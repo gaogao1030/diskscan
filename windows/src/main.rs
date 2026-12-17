@@ -70,21 +70,21 @@ fn run(args: Vec<String>) -> Result<i32> {
         ("downloads", "检查下载目录", rules::downloads),
         ("system", "检查系统组件", rules::system),
     ];
+    // The whole-drive walk goes first so the other parts can reuse its directory sizes.
+    let cover_wanted = s.opt.wants("cover");
+    let mut steps: Vec<(&str, &str, Step)> = steps.into();
+    if cover_wanted {
+        steps.insert(0, ("cover", "统计全盘占用", cover::measure));
+    }
     for (key, label, step) in steps {
-        if s.opt.wants(key) {
+        if key == "cover" || s.opt.wants(key) {
             s.log(&format!("{label}…"));
             let t = Instant::now();
             step(&mut s);
             s.stages.push((key.into(), t.elapsed().as_millis() as u64))
         }
     }
-    let cover = s.opt.wants("cover").then(|| {
-        let t = Instant::now();
-        let c = cover::run(&mut s);
-        s.stages
-            .push(("cover".into(), t.elapsed().as_millis() as u64));
-        c
-    });
+    let cover = cover_wanted.then(|| cover::run(&s));
     let planned = match &s.opt.plan {
         Some(p) => Some(plan::write(&s, p)?),
         None => None,

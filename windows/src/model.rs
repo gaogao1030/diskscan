@@ -131,6 +131,8 @@ pub struct Scan {
     pub findings: Vec<Finding>,
     pub warnings: Vec<String>,
     pub stages: Vec<(String, u64)>,
+    // Directory sizes of the whole drive, when the overview was requested. Reused by other parts.
+    pub tree: Option<crate::walk::Tree>,
     pub now: i64,
 }
 impl Scan {
@@ -143,6 +145,7 @@ impl Scan {
             findings: vec![],
             warnings: vec![],
             stages: vec![],
+            tree: None,
             now: now(),
         }
     }

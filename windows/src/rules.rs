@@ -768,16 +768,23 @@ pub fn system(s: &mut Scan) {
         if !p.exists() {
             continue;
         }
-        let w = walk(&p, false);
-        if w.bytes < s.opt.min.max(1) {
+        // Large folders were already measured by the whole-drive walk.
+        let (bytes, incomplete) = match s.tree.as_ref().and_then(|t| t.get(&p)) {
+            Some(v) => v,
+            None => {
+                let w = walk(&p, false);
+                (w.bytes, w.incomplete)
+            }
+        };
+        if bytes < s.opt.min.max(1) {
             continue;
         }
-        let reason = if w.incomplete {
+        let reason = if incomplete {
             format!("由 Windows 或应用管理，{}，实际可能更大", denied(s))
         } else {
             "由 Windows 或应用管理".into()
         };
-        s.add(Finding::new("system", label, w.bytes, Info, reason, vec![p]).hint(hint))
+        s.add(Finding::new("system", label, bytes, Info, reason, vec![p]).hint(hint))
     }
     let files: [(&str, &str, &str); 3] = [
         (
