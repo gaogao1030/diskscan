@@ -59,6 +59,12 @@ fn feed(h: &mut Sha256, rel: &Path, m: &fs::Metadata) {
         0
     };
     h.update([kind]);
+    // A folder's times as listed by its parent are a copy NTFS refreshes lazily, for example
+    // after the folder was last opened, which this walk itself does. Its contents are covered by
+    // the entries below it, so folders inside the walk contribute only their name.
+    if kind == 1 && !rel.as_os_str().is_empty() {
+        return;
+    }
     h.update(m.len().to_le_bytes());
     h.update(nanos(m.modified()).to_le_bytes());
     h.update(nanos(m.created()).to_le_bytes());
