@@ -14,7 +14,10 @@ diskscan --apply plan.json --dry-run      # 只复核计划，不做改动
 diskscan --apply plan.json                # 逐项确认后清理
 diskscan --apply plan.json --yes          # 只自动处理「可直接清理」的项目
 diskscan --only temp,cache --min-mb 50    # 只看部分内容
+diskscan --skip cover                     # 跳过全盘统计，很快出结果
 ```
+
+全盘统计（`cover`）要把系统盘每个目录读一遍。刚开机或在云盘上，可能要几分钟；之后再扫会快很多。加 `-v` 可以看到各部分耗时。
 
 Windows 临时文件夹、系统转储、Windows 更新缓存等位置需要管理员身份才能读取。要完整检查，在「以管理员身份运行」的终端里执行。
 

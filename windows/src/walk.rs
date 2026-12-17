@@ -141,95 +141,53 @@ struct Node {
     own: u64,
     unreadable: bool,
 }
-struct Queue {
-    todo: Vec<usize>,
-    busy: usize,
-}
 // Sizes of every directory of at least `keep` bytes below root (root itself always included).
-// Directories are read by several threads at once: on cloud or cold disks each read waits on
-// storage, so the walk is latency bound rather than CPU bound.
+// One thread, depth first, in listing order. Reading many directories at once was about three
+// times slower on a cold cloud disk (scattered reads defeat read-ahead and hit IOPS limits).
+// No recursion, so deep trees cannot exhaust the stack.
 pub fn tree(root: &Path, keep: u64) -> Tree {
-    use std::sync::{Condvar, Mutex};
-    let nodes = Mutex::new(vec![Node {
+    let mut nodes = vec![Node {
         path: root.to_owned(),
         parent: usize::MAX,
         own: 0,
         unreadable: false,
-    }]);
-    let queue = Mutex::new(Queue {
-        todo: vec![0],
-        busy: 0,
-    });
-    let ready = Condvar::new();
-    let threads = std::thread::available_parallelism()
-        .map_or(4, |n| n.get() * 2)
-        .clamp(4, 32);
-    let work = || {
-        loop {
-            let idx = {
-                let mut q = queue.lock().unwrap();
-                loop {
-                    if let Some(i) = q.todo.pop() {
-                        q.busy += 1;
-                        break i;
+    }];
+    let mut stack = vec![0usize];
+    while let Some(idx) = stack.pop() {
+        let (mut own, mut bad, mut dirs) = (0u64, false, vec![]);
+        match fs::read_dir(&nodes[idx].path) {
+            Err(_) => bad = true,
+            Ok(read) => {
+                for e in read {
+                    let Ok((p, m)) = e.and_then(|e| e.metadata().map(|m| (e.path(), m))) else {
+                        bad = true;
+                        continue;
+                    };
+                    if linkish(&m) || cloud(&m) {
+                        continue;
                     }
-                    if q.busy == 0 {
-                        ready.notify_all();
-                        return;
-                    }
-                    q = ready.wait(q).unwrap();
-                }
-            };
-            let path = nodes.lock().unwrap()[idx].path.clone();
-            let (mut own, mut bad, mut dirs) = (0u64, false, vec![]);
-            match fs::read_dir(&path) {
-                Err(_) => bad = true,
-                Ok(read) => {
-                    for e in read {
-                        let Ok((p, m)) = e.and_then(|e| e.metadata().map(|m| (e.path(), m))) else {
-                            bad = true;
-                            continue;
-                        };
-                        if linkish(&m) || cloud(&m) {
-                            continue;
-                        }
-                        if m.is_dir() {
-                            dirs.push(p)
-                        } else {
-                            own += m.len()
-                        }
+                    if m.is_dir() {
+                        dirs.push(p)
+                    } else {
+                        own += m.len()
                     }
                 }
             }
-            let added: Vec<usize> = {
-                let mut n = nodes.lock().unwrap();
-                n[idx].own = own;
-                n[idx].unreadable = bad;
-                dirs.into_iter()
-                    .map(|path| {
-                        n.push(Node {
-                            path,
-                            parent: idx,
-                            own: 0,
-                            unreadable: false,
-                        });
-                        n.len() - 1
-                    })
-                    .collect()
-            };
-            let mut q = queue.lock().unwrap();
-            q.todo.extend(added);
-            q.busy -= 1;
-            ready.notify_all();
         }
-    };
-    std::thread::scope(|s| {
-        for _ in 0..threads {
-            s.spawn(work);
+        nodes[idx].own = own;
+        nodes[idx].unreadable = bad;
+        // Pushed in reverse so the first listed child is visited first.
+        for path in dirs.into_iter().rev() {
+            nodes.push(Node {
+                path,
+                parent: idx,
+                own: 0,
+                unreadable: false,
+            });
+            stack.push(nodes.len() - 1)
         }
-    });
+    }
     // Children always come after their parent, so one backward pass adds everything up.
-    let nodes = nodes.into_inner().unwrap();
     let mut total: Vec<(u64, bool)> = nodes.iter().map(|n| (n.own, n.unreadable)).collect();
     for i in (1..nodes.len()).rev() {
         let (bytes, bad) = total[i];
