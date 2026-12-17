@@ -128,7 +128,10 @@ fn stamp(root: &Path) -> Result<String> {
     }
     Ok(format!("{:x}", h.finalize()))
 }
-fn stamps(a: &Action) -> Result<Vec<String>> {
+pub fn judged_by_age(a: &Action) -> bool {
+    matches!(a.kind, Kind::Download | Kind::Temporary)
+}
+pub fn stamps(a: &Action) -> Result<Vec<String>> {
     a.targets
         .iter()
         .chain(a.keep.iter())
@@ -140,10 +143,9 @@ fn allowed(home: &Path, a: &Action, tmp: Option<&Path>) -> bool {
         return false;
     }
     if a.kind == Kind::Duplicate
-        && !a
-            .keep
-            .as_ref()
-            .is_some_and(|p| p.starts_with(home) && p.is_file())
+        && !a.keep.as_ref().is_some_and(|p| {
+            p.starts_with(home) && p.is_file() && duplicates::keep_allowed(home, p)
+        })
     {
         return false;
     }
@@ -286,6 +288,10 @@ pub fn generate(s: &mut Scan, path: &Path) -> Result<usize> {
             f.block("无法安全记录目录或含受保护项目");
             continue;
         };
+        if judged_by_age(&a) && f.judged.as_ref() != Some(&stamps) {
+            f.block("判定之后文件已变化，请重新扫描");
+            continue;
+        }
         let auto = f.risk == Safe && auto_ok(&s.opt.home, &a);
         items.push(Item {
             title: f.title.clone(),
@@ -501,6 +507,35 @@ mod tests {
         assert_eq!(fs::read(trash.join("foo")).unwrap(), b"old");
         std::os::unix::fs::symlink(trash.join("foo"), &p).unwrap();
         assert!(stamp(&p).is_err())
+    }
+    #[test]
+    fn plan_matches_the_file_that_was_judged() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().canonicalize().unwrap();
+        fs::create_dir(home.join("Downloads")).unwrap();
+        let (same, swapped) = (home.join("Downloads/a.mov"), home.join("Downloads/b.mov"));
+        for p in [&same, &swapped] {
+            fs::write(p, vec![7u8; 4096]).unwrap()
+        }
+        let opt =
+            crate::cli::Options::parse(home.clone(), vec!["--script".into(), "x".into()]).unwrap();
+        let mut s = Scan::new(opt);
+        s.snap.reliable = true;
+        for p in [&same, &swapped] {
+            s.add(
+                Finding::new("downloads", "old", 4096, Review, "", vec![p.clone()])
+                    .trash(Kind::Download),
+            )
+        }
+        assert!(s.findings.iter().all(|f| f.judged.is_some()));
+        // Replaced by a different file after the age rule accepted it.
+        fs::remove_file(&swapped).unwrap();
+        fs::write(&swapped, b"fresh").unwrap();
+        let n = generate(&mut s, &home.join("plan.sh")).unwrap();
+        assert_eq!(n, 1);
+        assert!(s.findings[0].action.is_some());
+        assert!(s.findings[1].action.is_none());
+        assert!(s.findings[1].reason.contains("判定之后文件已变化"));
     }
     #[test]
     fn anchor_is_protected() {

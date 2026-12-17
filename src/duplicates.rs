@@ -225,9 +225,14 @@ fn area(home: &Path, p: &Path) -> Area {
     if crate::inspect::protected(p) {
         return Area::Managed;
     }
-    let low = p.to_string_lossy().to_lowercase();
-    if low.contains(".photoslibrary/") {
+    if photo_original(home, p) {
         return Area::Photo;
+    }
+    let low = p.to_string_lossy().to_lowercase();
+    // Other library content (derivatives, shared or system-managed libraries such as
+    // ~/Library/Photos/Libraries/Syndication.photoslibrary) is neither moved nor kept.
+    if low.contains(".photoslibrary/") {
+        return Area::Managed;
     }
     if p.ancestors().any(|a| {
         MANAGED.contains(&name(a))
@@ -292,6 +297,49 @@ fn area(home: &Path, p: &Path) -> Area {
 }
 pub fn personal(home: &Path, p: &Path) -> bool {
     area(home, p) == Area::Personal
+}
+// Copies cloned from one another share blocks only among themselves, so each reports no
+// private bytes. When every member of such a clone group is a target, moving them all frees
+// one copy. Groups that include a kept file, or members with private blocks, add nothing.
+fn clone_bonus(all: &[PathBuf], targets: &[PathBuf]) -> u64 {
+    let mut groups = HashMap::<(u64, u64), (usize, usize, bool, u64)>::new();
+    for p in all {
+        let Ok(m) = p.symlink_metadata() else {
+            continue;
+        };
+        let Some(id) = crate::darwin::clone_id(p) else {
+            continue;
+        };
+        let g = groups.entry((m.dev(), id)).or_insert((0, 0, true, 0));
+        g.0 += 1;
+        if targets.contains(p) {
+            g.1 += 1;
+            g.2 &= crate::darwin::private_bytes(p) == Some(0);
+            g.3 = g.3.max(m.blocks() * 512);
+        }
+    }
+    groups
+        .values()
+        .filter(|(members, targeted, unshared, _)| *members > 1 && members == targeted && *unshared)
+        .map(|g| g.3)
+        .sum()
+}
+// Originals inside a Photos library in ~/Pictures. Only these may stand in for a personal copy.
+fn photo_original(home: &Path, p: &Path) -> bool {
+    let Ok(rel) = p.strip_prefix(home.join("Pictures")) else {
+        return false;
+    };
+    let mut parts = rel.components().map(|c| c.as_os_str().to_string_lossy());
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(lib), Some(sub), Some(_))
+            if lib.to_lowercase().ends_with(".photoslibrary")
+                && matches!(sub.as_ref(), "originals" | "Masters")
+    )
+}
+// What a duplicate plan may keep: a personal copy or a Photos original.
+pub fn keep_allowed(home: &Path, p: &Path) -> bool {
+    matches!(area(home, p), Area::Personal | Area::Photo)
 }
 fn score(p: &Path) -> (usize, i64, &Path) {
     let s = p.to_string_lossy().to_lowercase();
@@ -436,23 +484,24 @@ pub fn scan(scan: &mut Scan) {
             continue;
         }
         let u = usage(&users);
-        if u.private == Some(0) {
+        let bonus = clone_bonus(&paths, &users);
+        if u.private == Some(0) && bonus == 0 {
             shared += 1;
             continue;
         }
         let keep = keep.unwrap();
-        let mut f = Finding::new(
-            "dup",
-            title,
-            u.estimate,
-            Review,
-            format!(
-                "保留 {}，操作前重新比较全部内容",
-                short(&scan.opt.home, &keep)
-            ),
-            paths,
-        )
-        .amounts(u.logical, u.alloc, u.private);
+        let mut reason = format!(
+            "保留 {}，操作前重新比较全部内容",
+            short(&scan.opt.home, &keep)
+        );
+        if bonus > 0 {
+            reason.push_str("。部分副本互为克隆，全部移走才能腾出这部分空间");
+        }
+        let mut f = Finding::new("dup", title, u.estimate + bonus, Review, reason, paths).amounts(
+            u.logical,
+            u.alloc,
+            if bonus > 0 { None } else { u.private },
+        );
         f.action = Some(Action {
             kind: Kind::Duplicate,
             targets: users,

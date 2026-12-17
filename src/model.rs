@@ -64,6 +64,9 @@ pub struct Finding {
     pub project: Option<PathBuf>,
     #[serde(skip)]
     pub guards: Vec<crate::projects::Guard>,
+    // File identity recorded when an age-based rule accepted the target. The plan must match it.
+    #[serde(skip)]
+    pub judged: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<Action>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -94,6 +97,7 @@ impl Finding {
             holders: vec![],
             project: None,
             guards: vec![],
+            judged: None,
             action: None,
             logical_size: None,
             allocated_size: None,
@@ -218,6 +222,17 @@ impl Scan {
                 f.block("扫描不完整或路径发生变化，已禁用清理")
             } else {
                 f.command = "通过 --script 复核后移到废纸篓".into()
+            }
+        }
+        // Age-based decisions describe the file as it is now. Later stages can take minutes,
+        // so the plan must refer to this exact state, not to whatever is there when it is written.
+        if self.opt.script.is_some()
+            && let Some(a) = &f.action
+            && crate::cleanup::judged_by_age(a)
+        {
+            match crate::cleanup::stamps(a) {
+                Ok(v) => f.judged = Some(v),
+                Err(_) => f.block("无法记录文件状态，已禁用清理"),
             }
         }
         self.findings.push(f)

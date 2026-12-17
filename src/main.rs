@@ -16,7 +16,10 @@ mod system;
 
 use anyhow::{Context, Result, ensure};
 use model::Scan;
-use std::{path::PathBuf, time::Instant};
+use std::{
+    path::{Path, PathBuf},
+    time::Instant,
+};
 pub const MB: u64 = 1024 * 1024;
 pub const GB: u64 = 1024 * MB;
 
@@ -38,12 +41,21 @@ fn run(args: Vec<String>) -> Result<()> {
         return cleanup::apply(&home, &args[1..]);
     }
     let opt = cli::Options::parse(home, args)?;
+    ensure!(
+        opt.script.as_deref() != Some(Path::new("-")),
+        "--script 需要文件路径，不能写到标准输出"
+    );
+    // Check outputs before scanning, so a bad path does not cost a full scan.
     for p in opt.json.iter().chain(opt.script.iter()) {
-        ensure!(
-            p.as_os_str() == "-" || !p.try_exists()?,
-            "输出已存在 {}，请另选文件名",
-            p.display()
-        )
+        if p.as_os_str() == "-" {
+            continue;
+        }
+        ensure!(!p.try_exists()?, "输出已存在 {}，请另选文件名", p.display());
+        let dir = p
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        ensure!(dir.is_dir(), "输出目录不存在 {}", dir.display())
     }
     let start = Instant::now();
     let previous = report::previous(&opt);

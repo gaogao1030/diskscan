@@ -120,7 +120,10 @@ pub fn caches(s: &mut Scan) {
             && !rel.contains("torch")
             && !rel.contains("whisper")
         {
-            f = f.trash(Kind::Cache);
+            // Candidates count only what moving them frees: hard links and clones stay behind.
+            let u = crate::scanner::usage(std::slice::from_ref(&p));
+            f.size = u.estimate;
+            f = f.trash(Kind::Cache).amounts(u.logical, u.alloc, u.private);
         }
         s.add(f.busy(cache_tool_running(&p, &s.snap)))
     }
@@ -271,7 +274,9 @@ pub fn temporary(s: &mut Scan) {
             continue;
         }
         let st = s.inv.stats(&p);
-        if st.incomplete || s.age(st.latest.max(modified(&p))) < s.opt.tmp_days {
+        // Extracted or copied files keep old mtimes; the entry's ctime shows when it arrived.
+        let touched = st.latest.max(modified(&p)).max(changed(&p));
+        if st.incomplete || s.age(touched) < s.opt.tmp_days {
             continue;
         }
         let g = grouped.entry(group(name(&p))).or_default();
@@ -423,6 +428,15 @@ pub fn jobs(s: &mut Scan) {
     }
 }
 const INSTALLERS: &[&str] = &[".dmg", ".pkg", ".mpkg", ".xip", ".iso"];
+// Encrypted disk images (version 2 header) are often used as vaults, not installers.
+fn encrypted_image(p: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 8];
+    regular(p).and_then(|mut f| f.read_exact(&mut head)).is_ok() && &head == b"encrcdsa"
+}
+fn changed(p: &Path) -> i64 {
+    p.symlink_metadata().map_or(0, |m| m.ctime())
+}
 pub fn download_file(home: &Path, p: &Path) -> bool {
     (p.starts_with(home.join("Downloads")) || p.starts_with(home.join("Desktop")))
         && personal(home, p)
@@ -480,12 +494,17 @@ pub fn downloads(s: &mut Scan, apps: &Apps) {
                     continue;
                 }
                 let size = m.blocks() * 512;
-                let why = if download && suffix(&low, INSTALLERS) && size >= MB {
+                // Extracted or copied files keep old mtimes; ctime shows when they arrived here.
+                let touched = m.mtime().max(m.ctime());
+                let vault = low.ends_with(".dmg") && encrypted_image(&p);
+                let why = if download && vault && size >= MB {
+                    "加密磁盘映像，可能存有个人资料，请自行确认".to_owned()
+                } else if download && suffix(&low, INSTALLERS) && size >= MB {
                     apps.match_file(&low)
                         .map(|a| format!("文件名与已安装的 {a} 相似，请核对安装包版本"))
                         .unwrap_or_else(|| format!("安装包，修改于 {}", date(m.mtime())))
-                } else if download && size >= 200 * MB && s.age(m.mtime()) >= 180 {
-                    format!("大文件，约 {} 天未改动", s.age(m.mtime()))
+                } else if download && size >= 200 * MB && s.age(touched) >= 180 {
+                    format!("大文件，约 {} 天未改动", s.age(touched))
                 } else if !download && size >= 500 * MB {
                     format!(
                         "个人大文件，最后打开或改动于 {}",
@@ -494,17 +513,28 @@ pub fn downloads(s: &mut Scan, apps: &Apps) {
                 } else {
                     continue;
                 };
-                let can =
-                    download && download_file(&h, &p) && !suffix(&low, &crate::scanner::ARCHIVES);
+                // Another hard link keeps the data alive, and clones free only their private blocks.
+                let linked = m.nlink() > 1;
+                let can = download
+                    && !linked
+                    && !vault
+                    && download_file(&h, &p)
+                    && !suffix(&low, &crate::scanner::ARCHIVES);
+                let why = if linked {
+                    format!("{why}，另有硬链接，移走这一个不会腾出空间")
+                } else {
+                    why
+                };
+                let u = crate::scanner::usage(std::slice::from_ref(&p));
                 let mut f = Finding::new(
                     "downloads",
                     short(&h, &p),
-                    size,
+                    u.estimate,
                     if can { Review } else { Info },
                     why,
                     vec![p],
                 )
-                .amounts(m.len(), size, None);
+                .amounts(u.logical, u.alloc, u.private);
                 if can {
                     f = f.trash(Kind::Download)
                 }

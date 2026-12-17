@@ -172,15 +172,38 @@ pub fn parse_size(s: &str, unit: &str) -> Option<u64> {
 pub struct Snapshot {
     pub reliable: bool,
     open: BTreeSet<PathBuf>,
+    // Directories holding an open file whose name lsof printed with escapes. The exact
+    // path is unknown, so everything inside such a directory counts as in use.
+    fuzzy: BTreeSet<PathBuf>,
     owners: BTreeMap<PathBuf, BTreeSet<u32>>,
     pub cwd: BTreeMap<u32, PathBuf>,
+    fuzzy_cwd: BTreeSet<PathBuf>,
     pub procs: BTreeMap<u32, (u32, String, String)>,
+}
+// lsof escapes control characters, backslashes, invisible and (outside a UTF-8 locale)
+// all non-ASCII characters as \n, \xNN or ^X. Keep only the components before the first
+// escape; the caller treats that prefix as ambiguous.
+fn unescaped_prefix(raw: &[u8]) -> Option<PathBuf> {
+    if !raw.iter().any(|&b| b == b'\\' || b == b'^') {
+        return None;
+    }
+    let mut prefix = PathBuf::from("/");
+    for part in raw.split(|&b| b == b'/').filter(|c| !c.is_empty()) {
+        if part.iter().any(|&b| b == b'\\' || b == b'^') {
+            break;
+        }
+        prefix.push(OsStr::from_bytes(part));
+    }
+    Some(prefix)
 }
 impl Snapshot {
     pub fn load() -> Self {
         let mut s = Self::default();
+        // A fixed UTF-8 locale keeps non-ASCII names as raw bytes instead of \xNN escapes.
         let Ok(data) = capture(
-            Command::new("/usr/sbin/lsof").args(["-n", "-P", "-F0pfn"]),
+            Command::new("/usr/sbin/lsof")
+                .env("LC_ALL", "en_US.UTF-8")
+                .args(["-n", "-P", "-F0pfn"]),
             120,
             false,
         ) else {
@@ -231,7 +254,16 @@ impl Snapshot {
                 }
                 b'f' => cwd = val == b"cwd",
                 b'n' if val.starts_with(b"/") => {
-                    let path = PathBuf::from(OsStr::from_bytes(val));
+                    let fuzzy = unescaped_prefix(val);
+                    let path = fuzzy
+                        .clone()
+                        .unwrap_or_else(|| PathBuf::from(OsStr::from_bytes(val)));
+                    if let Some(dir) = fuzzy {
+                        if cwd {
+                            self.fuzzy_cwd.insert(dir.clone());
+                        }
+                        self.fuzzy.insert(dir);
+                    }
                     if cwd && let Some(p) = pid {
                         self.cwd.insert(p, path.clone());
                     }
@@ -266,6 +298,12 @@ impl Snapshot {
             .range(p.to_path_buf()..)
             .next()
             .is_some_and(|x| x.starts_with(p))
+            || self.fuzzy.iter().any(|d| p.starts_with(d))
+    }
+    // Whether some process runs with its working directory inside root.
+    pub fn cwd_within(&self, root: &Path) -> bool {
+        self.cwd.values().any(|p| p.starts_with(root))
+            || self.fuzzy_cwd.iter().any(|d| root.starts_with(d))
     }
     pub fn running(&self, name: &str) -> bool {
         self.procs
@@ -380,5 +418,20 @@ mod tests {
         assert!(s.busy(Path::new("/a/b")));
         assert!(!s.busy(Path::new("/a/bb")));
         assert_eq!(s.cwd[&44], Path::new("/a/b/c"))
+    }
+    #[test]
+    fn escaped_names_mark_their_directory() {
+        let mut s = Snapshot::default();
+        s.parse_open(
+            b"p7\0\nfcwd\0n/w/r\\x\xe5/x\0\nf3\0n/d/nl\\nx.dmg\0\nf4\0n/e/\\xe5\\xae.dmg\0",
+        );
+        // The real names are unknown; anything in those directories counts as in use.
+        assert!(s.busy(Path::new("/d/nl\nx.dmg")));
+        assert!(s.busy(Path::new("/d/other.dmg")));
+        assert!(s.busy(Path::new("/e/安装.dmg")));
+        assert!(!s.busy(Path::new("/f/file")));
+        assert!(s.cwd_within(Path::new("/w")));
+        assert!(s.cwd_within(Path::new("/w/r\u{e5}/x")));
+        assert!(!s.cwd_within(Path::new("/v")));
     }
 }

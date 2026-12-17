@@ -260,9 +260,8 @@ fn envs(s: &mut Scan, i: &Index) {
     }
     for p in paths {
         let n = name(&p).to_owned();
-        let busy = active.contains(&p)
-            || s.snap.running(&format!("/envs/{n}/"))
-            || s.snap.cwd.values().any(|d| d.starts_with(&p));
+        let busy =
+            active.contains(&p) || s.snap.running(&format!("/envs/{n}/")) || s.snap.cwd_within(&p);
         if !busy && refs.as_ref().is_some_and(|v| v.contains(&n)) {
             continue;
         }

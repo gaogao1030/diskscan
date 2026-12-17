@@ -196,7 +196,7 @@ impl Guard {
                 branch,
                 base,
             } => {
-                !snap.cwd.values().any(|p| p.starts_with(root))
+                !snap.cwd_within(root)
                     && worktrees(main).is_some_and(|ws| {
                         ws.iter().skip(1).any(|w| {
                             w.path == *root
@@ -567,7 +567,7 @@ pub fn builds(s: &mut Scan, idx: &Index) {
             }
             reason.push_str("，保留 target 根目录、未知文件和 worktree");
             if checked && let Some(w) = linked {
-                if s.snap.cwd.values().any(|p| p.starts_with(&w.path)) {
+                if s.snap.cwd_within(&w.path) {
                     reason.push_str("，有进程在此工作区运行")
                 } else if !settled(&w.path) {
                     reason.push_str("，工作区有改动、Git 操作未完成或状态不可用")
@@ -702,11 +702,7 @@ fn worktrees_done(s: &mut Scan, idx: &Index) {
     }
     let mut done = BTreeMap::<PathBuf, Vec<(PathBuf, Vec<String>)>>::new();
     for (path, w) in &idx.work {
-        if s.snap.cwd.values().any(|p| p.starts_with(path))
-            || s.snap.busy(path)
-            || !settled(path)
-            || merged(w).is_none()
-        {
+        if s.snap.cwd_within(path) || s.snap.busy(path) || !settled(path) || merged(w).is_none() {
             continue;
         }
         // A freshly created worktree has no commits of its own and therefore looks merged.

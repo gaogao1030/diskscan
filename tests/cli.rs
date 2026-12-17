@@ -579,6 +579,159 @@ fn detached_worktrees_and_nested_targets() {
     );
     assert!(release.join("object").exists() && check.join("debug/object").exists());
 }
+fn dup_scan(h: &Path) -> Value {
+    json(
+        cli(h)
+            .args([
+                "--only",
+                "dup",
+                "--min-dup-mb",
+                "0.01",
+                "--no-cache",
+                "--roots",
+                "Library",
+                "Documents",
+                "Downloads",
+                "Pictures",
+                "--json",
+                "-",
+            ])
+            .output()
+            .unwrap(),
+    )
+}
+fn planned(r: &Value) -> Vec<&Value> {
+    r["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| !f["action"].is_null())
+        .collect()
+}
+#[test]
+fn only_real_photo_originals_replace_personal_copies() {
+    let (_tmp, h) = sandbox();
+    let body = vec![9u8; 300000];
+    let synced = h.join("Library/Photos/Libraries/Syndication.photoslibrary/originals/A/p.jpg");
+    let docs = h.join("Documents/p.jpg");
+    let down = h.join("Downloads/p.jpg");
+    for p in [&synced, &docs, &down] {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, &body).unwrap();
+    }
+    fs::create_dir(h.join("Pictures")).unwrap();
+    // A system-managed shared library must not stand in for personal copies.
+    let r = dup_scan(&h);
+    let rows = planned(&r);
+    assert_eq!(rows.len(), 1, "{r}");
+    assert_eq!(rows[0]["action"]["keep"], serde_json::json!(docs));
+    assert_eq!(rows[0]["action"]["targets"], serde_json::json!([down]));
+    // An original in the user's own Photos library may.
+    let original = h.join("Pictures/Photos Library.photoslibrary/originals/B/p.jpg");
+    fs::create_dir_all(original.parent().unwrap()).unwrap();
+    fs::write(&original, &body).unwrap();
+    let r = dup_scan(&h);
+    let rows = planned(&r);
+    assert_eq!(rows.len(), 1, "{r}");
+    assert_eq!(rows[0]["action"]["keep"], serde_json::json!(original));
+    assert_eq!(
+        rows[0]["action"]["targets"],
+        serde_json::json!([docs, down])
+    );
+}
+#[test]
+fn copies_cloned_from_each_other_still_count() {
+    let (_tmp, h) = sandbox();
+    let body: Vec<u8> = (0..400000u32).map(|i| (i % 251) as u8).collect();
+    let keep = h.join("Documents/movie.mp4");
+    let a = h.join("Downloads/x/movie.mp4");
+    let b = h.join("Downloads/x/movie2.mp4");
+    for p in [&keep, &a] {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, &body).unwrap();
+    }
+    assert!(
+        Command::new("/bin/cp")
+            .arg("-c")
+            .args([&a, &b])
+            .status()
+            .unwrap()
+            .success()
+    );
+    for d in ["Pictures", "Library"] {
+        fs::create_dir(h.join(d)).unwrap();
+    }
+    let r = dup_scan(&h);
+    let rows = planned(&r);
+    assert_eq!(rows.len(), 1, "{r}");
+    assert_eq!(rows[0]["action"]["keep"], serde_json::json!(keep));
+    assert_eq!(rows[0]["action"]["targets"], serde_json::json!([a, b]));
+    assert!(
+        rows[0]["size"].as_u64().unwrap() >= body.len() as u64,
+        "{r}"
+    );
+}
+#[test]
+fn hard_linked_download_is_not_a_candidate() {
+    let (_tmp, h) = sandbox();
+    let p = h.join("Downloads/tool.dmg");
+    fs::write(&p, vec![1u8; 2 * 1024 * 1024]).unwrap();
+    fs::create_dir(h.join("Documents")).unwrap();
+    fs::hard_link(&p, h.join("Documents/tool.dmg")).unwrap();
+    let r = json(
+        cli(&h)
+            .args(["--only", "downloads", "--json", "-"])
+            .output()
+            .unwrap(),
+    );
+    let f = r["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["paths"] == serde_json::json!([p]))
+        .unwrap_or_else(|| panic!("{r}"));
+    assert!(f["action"].is_null(), "{f}");
+    assert_eq!(f["size"], 0);
+    assert!(f["reason"].as_str().unwrap().contains("硬链接"));
+}
+#[test]
+fn encrypted_disk_image_is_not_an_installer() {
+    let (_tmp, h) = sandbox();
+    let p = h.join("Downloads/vault.dmg");
+    let mut body = b"encrcdsa".to_vec();
+    body.resize(2 * 1024 * 1024, 3);
+    fs::write(&p, body).unwrap();
+    let r = json(
+        cli(&h)
+            .args(["--only", "downloads", "--json", "-"])
+            .output()
+            .unwrap(),
+    );
+    let f = r["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["paths"] == serde_json::json!([p]))
+        .unwrap_or_else(|| panic!("{r}"));
+    assert!(f["action"].is_null(), "{f}");
+    assert!(f["reason"].as_str().unwrap().contains("加密磁盘映像"));
+}
+#[test]
+fn output_paths_are_checked_before_scanning() {
+    let (_tmp, h) = sandbox();
+    let out = cli(&h)
+        .args(["--only", "backup", "--script", "-"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(!h.join("-").exists());
+    let out = cli(&h)
+        .args(["--only", "backup", "--json", "missing/r.json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("输出目录不存在"));
+}
 #[test]
 fn advisory_items_never_become_cleanup_targets() {
     let (_tmp, h) = sandbox();
