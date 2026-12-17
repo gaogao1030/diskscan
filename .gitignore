@@ -1,0 +1,4 @@
+/target/
+/dist/
+/.before-*/
+.DS_Store

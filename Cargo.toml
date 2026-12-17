@@ -1,0 +1,22 @@
+[package]
+name = "diskscan"
+version = "1.1.0"
+edition = "2024"
+rust-version = "1.93"
+description = "macOS 磁盘占用分析与可复核的清理计划"
+publish = false
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+libc = "0.2"
+plist = "1"
+regex = "1"
+rusqlite = "0.32"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+
+[profile.release]
+strip = "debuginfo"
