@@ -4,16 +4,17 @@ use crate::{
     MB,
     locs::Locs,
     model::*,
-    rules::{children, real_dir},
+    rules::{children, entries, plain_dir, real_dir},
     walk::walk,
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     path::{Path, PathBuf},
     process::Command,
 };
 
 const RUST: &str = "Rust 编译产物";
+const FOLDER_BUDGET: usize = 300_000;
 const PROFILES: &[&str] = &[
     "debug",
     "release",
@@ -101,15 +102,23 @@ pub fn cargo_parts(target: &Path) -> Vec<PathBuf> {
     go(target, false, &mut out);
     out
 }
-fn sibling_ext(dir: &Path, exts: &[&str]) -> bool {
-    children(dir).iter().any(|p| {
-        p.extension()
-            .is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)))
-    })
+// Lower-case names of the files next to a folder, taken from one directory listing.
+fn siblings(kids: &[(PathBuf, std::fs::Metadata)]) -> HashSet<String> {
+    kids.iter()
+        .filter(|(_, m)| !m.is_dir())
+        .map(|(p, _)| name(p).to_lowercase())
+        .collect()
 }
 fn classify(p: &Path) -> Option<&'static str> {
-    let parent = p.parent()?;
-    let sib = |n: &str| parent.join(n).is_file();
+    classify_in(p, &siblings(&entries(p.parent()?)))
+}
+fn classify_in(p: &Path, files: &HashSet<String>) -> Option<&'static str> {
+    let sib = |n: &str| files.contains(&n.to_lowercase());
+    let sibling_ext = |exts: &[&str]| {
+        files
+            .iter()
+            .any(|n| exts.iter().any(|x| n.ends_with(&format!(".{x}"))))
+    };
     let lock = [
         "package-lock.json",
         "yarn.lock",
@@ -126,7 +135,7 @@ fn classify(p: &Path) -> Option<&'static str> {
         {
             "前端构建缓存"
         }
-        "bin" | "obj" if sibling_ext(parent, &["csproj", "fsproj", "vbproj"]) => ".NET 构建输出",
+        "bin" | "obj" if sibling_ext(&["csproj", "fsproj", "vbproj"]) => ".NET 构建输出",
         "build" | ".gradle"
             if [
                 "build.gradle",
@@ -144,31 +153,47 @@ fn classify(p: &Path) -> Option<&'static str> {
         _ => return None,
     })
 }
-fn discover(p: &Path, depth: u8, out: &mut BTreeSet<(PathBuf, &'static str)>) {
-    for q in children(p) {
-        if !real_dir(&q) {
+fn searchable(n: &str) -> bool {
+    !n.starts_with('.') && !n.starts_with('$') && !SKIP.contains(&n)
+}
+// Visits at most `budget` folders, so a huge tree cannot stall the scan.
+fn discover(p: &Path, depth: u8, out: &mut BTreeSet<(PathBuf, &'static str)>, budget: &mut usize) {
+    let kids = entries(p);
+    let files = siblings(&kids);
+    for (q, m) in kids {
+        if !plain_dir(&m) {
             continue;
         }
-        if let Some(kind) = classify(&q) {
+        if *budget == 0 {
+            return;
+        }
+        *budget -= 1;
+        if let Some(kind) = classify_in(&q, &files) {
             out.insert((q, kind));
-            continue;
-        }
-        let n = name(&q);
-        if depth > 0 && !n.starts_with('.') && !n.starts_with('$') && !SKIP.contains(&n) {
-            discover(&q, depth - 1, out)
+        } else if depth > 0 && searchable(name(&q)) {
+            discover(&q, depth - 1, out, budget)
         }
     }
 }
+// Whether a Git repository sits within `depth` levels, which marks a folder as a workspace.
+fn repo_within(p: &Path, depth: u8) -> bool {
+    let kids = entries(p);
+    kids.iter().any(|(q, _)| name(q) == ".git")
+        || (depth > 0
+            && kids
+                .iter()
+                .any(|(q, m)| plain_dir(m) && searchable(name(q)) && repo_within(q, depth - 1)))
+}
+// The user folder, plus top-level folders on the system drive that hold Git repositories.
+// Tool installations such as C:\tools or C:\Miniconda are left out.
 pub fn default_roots(l: &Locs) -> Vec<PathBuf> {
     let mut roots = vec![l.home.clone()];
-    for p in children(&l.drive) {
-        let n = name(&p);
-        if real_dir(&p)
-            && !n.starts_with('$')
-            && !n.starts_with('.')
-            && !SKIP.contains(&n)
+    for (p, m) in entries(&l.drive) {
+        if plain_dir(&m)
+            && searchable(name(&p))
             && !l.system_dirs().contains(&p)
             && !l.home.starts_with(&p)
+            && repo_within(&p, 3)
         {
             roots.push(p)
         }
@@ -198,8 +223,14 @@ pub fn builds(s: &mut Scan) {
         s.opt.projects.clone()
     };
     let mut found = BTreeSet::new();
+    let mut budget = FOLDER_BUDGET;
     for r in &roots {
-        discover(r, 6, &mut found)
+        discover(r, 6, &mut found, &mut budget)
+    }
+    if budget == 0 {
+        s.warn(format!(
+            "项目目录太多，只检查了前 {FOLDER_BUDGET} 个文件夹里的构建产物；可用 --projects 指定项目目录"
+        ))
     }
     let system = s.locs.system_dirs();
     for (dir, kind) in found {
@@ -311,7 +342,13 @@ mod tests {
         fs::write(proj.join("lib/package.json"), "{}").unwrap();
         fs::write(proj.join("dotnet/app.csproj"), "").unwrap();
         let mut found = BTreeSet::new();
-        discover(&l.home, 6, &mut found);
+        let mut all = usize::MAX;
+        discover(&l.home, 6, &mut found, &mut all);
+        // The budget stops the search instead of letting it run on.
+        let mut few = BTreeSet::new();
+        let mut budget = 2;
+        discover(&l.home, 6, &mut few, &mut budget);
+        assert!(few.is_empty() && budget == 0);
         let dirs: Vec<_> = found.iter().map(|(p, _)| p.clone()).collect();
         assert_eq!(
             dirs,
@@ -343,5 +380,14 @@ mod tests {
         fs::write(l.windows.join("app/package.json"), "{}").unwrap();
         fs::write(l.windows.join("app/package-lock.json"), "{}").unwrap();
         assert!(!allowed(&l, &sys));
+    }
+    #[test]
+    fn only_workspaces_on_the_drive_are_searched() {
+        let t = tempfile::tempdir().unwrap();
+        let l = Locs::under(t.path());
+        for d in ["tools/node/bin", "work/team/proj/.git", "Users/me"] {
+            fs::create_dir_all(t.path().join(d)).unwrap()
+        }
+        assert_eq!(default_roots(&l), [l.home.clone(), t.path().join("work")]);
     }
 }

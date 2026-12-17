@@ -130,6 +130,7 @@ pub struct Scan {
     pub procs: Option<BTreeSet<String>>,
     pub findings: Vec<Finding>,
     pub warnings: Vec<String>,
+    pub stages: Vec<(String, u64)>,
     pub now: i64,
 }
 impl Scan {
@@ -141,6 +142,7 @@ impl Scan {
             procs: None,
             findings: vec![],
             warnings: vec![],
+            stages: vec![],
             now: now(),
         }
     }

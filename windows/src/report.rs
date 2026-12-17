@@ -17,6 +17,7 @@ struct Report<'a> {
     cover: Option<&'a Cover>,
     warnings: &'a [String],
     planned: Option<usize>,
+    stages_ms: &'a [(String, u64)],
 }
 
 fn display(s: &Scan, r: &Report, cover: Option<&Cover>) {
@@ -102,6 +103,14 @@ fn display(s: &Scan, r: &Report, cover: Option<&Cover>) {
     }
     if let Some(c) = cover {
         println!("\n━━ 占用概览  ·  共统计 {}", human(c.scanned));
+        if r.total
+            .zip(r.free)
+            .is_some_and(|(t, f)| c.scanned > t.saturating_sub(f))
+        {
+            println!(
+                "  按文件长度统计：硬链接（例如 WinSxS）和压缩文件被重复或按原大小计算，所以多于已用空间"
+            );
+        }
         for (p, n) in &c.top {
             println!("  {:>11}  {}", human(*n), p.display())
         }
@@ -130,7 +139,16 @@ fn display(s: &Scan, r: &Report, cover: Option<&Cover>) {
     for w in &s.warnings {
         println!("  注意  {w}")
     }
+    if o.verbose && !r.stages_ms.is_empty() {
+        let parts: Vec<_> = r
+            .stages_ms
+            .iter()
+            .map(|(k, ms)| format!("{k} {:.1} 秒", *ms as f64 / 1000.))
+            .collect();
+        println!("  各部分耗时  {}", parts.join("、"))
+    }
     match r.planned {
+        Some(0) => println!("  没有可清理的项目，清理计划是空的。"),
         Some(n) => println!(
             "  已写出清理计划（{n} 项）。先运行 diskscan --apply 计划文件 --dry-run 预演，再去掉 --dry-run 逐项确认。"
         ),
@@ -138,6 +156,9 @@ fn display(s: &Scan, r: &Report, cover: Option<&Cover>) {
             println!("  要清理，运行 diskscan --plan plan.json 生成计划，再用 --apply 执行。")
         }
         None => {}
+    }
+    if let Some(p) = o.json.as_deref().filter(|p| *p != Path::new("-")) {
+        println!("  JSON 已写入 {}", p.display())
     }
 }
 
@@ -161,16 +182,16 @@ pub fn finish(
         cover: cover.as_ref(),
         warnings: &s.warnings,
         planned,
+        stages_ms: &s.stages,
     };
     let stdout = s.opt.json.as_deref() == Some(Path::new("-"));
     if stdout {
         println!("{}", serde_json::to_string(&r)?);
     } else {
-        display(&s, &r, cover.as_ref());
         if let Some(p) = &s.opt.json {
             plan::create(p, &serde_json::to_vec_pretty(&r)?)?;
-            eprintln!("JSON 已写入 {}", p.display());
         }
+        display(&s, &r, cover.as_ref());
     }
     Ok(0)
 }

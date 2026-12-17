@@ -73,10 +73,18 @@ fn run(args: Vec<String>) -> Result<i32> {
     for (key, label, step) in steps {
         if s.opt.wants(key) {
             s.log(&format!("{label}…"));
-            step(&mut s)
+            let t = Instant::now();
+            step(&mut s);
+            s.stages.push((key.into(), t.elapsed().as_millis() as u64))
         }
     }
-    let cover = s.opt.wants("cover").then(|| cover::run(&mut s));
+    let cover = s.opt.wants("cover").then(|| {
+        let t = Instant::now();
+        let c = cover::run(&mut s);
+        s.stages
+            .push(("cover".into(), t.elapsed().as_millis() as u64));
+        c
+    });
     let planned = match &s.opt.plan {
         Some(p) => Some(plan::write(&s, p)?),
         None => None,

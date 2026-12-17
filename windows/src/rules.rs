@@ -27,6 +27,21 @@ pub fn children(p: &Path) -> Vec<PathBuf> {
     v.sort();
     v
 }
+// Children together with the metadata the directory listing already carries. On Windows this
+// needs no extra file opens, unlike symlink_metadata on each path, so use it in every hot loop.
+pub fn entries(p: &Path) -> Vec<(PathBuf, fs::Metadata)> {
+    let mut v: Vec<_> = fs::read_dir(p)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.metadata().ok().map(|m| (e.path(), m)))
+        .collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v
+}
+pub fn plain_dir(m: &fs::Metadata) -> bool {
+    m.is_dir() && !linkish(m) && !walk::cloud(m)
+}
 fn meta(p: &Path) -> Option<fs::Metadata> {
     fs::symlink_metadata(p).ok()
 }
@@ -611,8 +626,7 @@ pub fn download_reason(p: &Path, m: &fs::Metadata, now: i64) -> Option<String> {
     }
 }
 fn files(root: &Path, depth: u8, out: &mut Vec<(PathBuf, fs::Metadata)>) {
-    for p in children(root) {
-        let Some(m) = meta(&p) else { continue };
+    for (p, m) in entries(root) {
         if linkish(&m) || walk::cloud(&m) {
             continue;
         }

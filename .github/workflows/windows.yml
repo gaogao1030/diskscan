@@ -37,7 +37,7 @@ jobs:
           $exe = ".\target\release\diskscan.exe"
           & $exe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $exe --plan plan.json --json scan.json
+          & $exe -v --plan plan.json --json scan.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # 1 means some items did not pass re-validation (for example a running program); that is expected here.
           & $exe --apply plan.json --dry-run
