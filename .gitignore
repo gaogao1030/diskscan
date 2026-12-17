@@ -2,3 +2,4 @@
 /dist/
 /.before-*/
 .DS_Store
+/windows/target/

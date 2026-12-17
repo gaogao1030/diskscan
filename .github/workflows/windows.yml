@@ -1,0 +1,49 @@
+name: windows
+
+on:
+  push:
+    branches: [main]
+    paths: ["windows/**", ".github/workflows/windows.yml"]
+  pull_request:
+    paths: ["windows/**", ".github/workflows/windows.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: windows
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: 更新 Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc --version
+      - name: 测试
+        run: cargo test --locked
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: 编译发布版
+        run: cargo build --locked --release
+      - name: 在 CI 机器上只读扫描并预演清理计划
+        run: |
+          $exe = ".\target\release\diskscan.exe"
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $exe --plan plan.json --json scan.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # 1 means some items did not pass re-validation (for example a running program); that is expected here.
+          & $exe --apply plan.json --dry-run
+          if ($LASTEXITCODE -gt 1) { exit $LASTEXITCODE }
+          exit 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: diskscan-windows
+          path: windows/target/release/diskscan.exe
