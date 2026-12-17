@@ -38,8 +38,20 @@
 
 最后一次扫描记录了 2,547,496 次文件遍历及 350,782 次目录遍历，包含若干模块的补充查询。2,438 个同尺寸候选中有 957 次克隆复用，快速和完整指纹合计命中 1,458 次。185 个条目因访问、变化或跨卷被跳过，另有 1 个云端占位条目及 4 次查重读取失败或变化。因此空间报表无法覆盖全部内容。
 
+## 1.2 实测修正
+
+在一台并行开发、worktree 较多的机器上，按 1.1 的报告手动清理后对照，发现以下遗漏。修正都附带测试，复现场景见 [命令行测试](tests/cli.rs) 中的 `detached_worktrees_and_nested_targets`。
+
+| 问题 | 影响 | 处理 |
+|---|---|---|
+| 分离 HEAD 的 worktree 一律判为「未确认提交已进入主分支」 | 发版、部署脚本反复使用的工作区多为分离 HEAD，即使提交就是 main 的最新提交，构建产物也从不进入候选。这台机器上约 8.6 GiB。 | [projects.rs](src/projects.rs) 不再要求分支名，仍只认主分支引用包含该提交。rebase、merge、cherry-pick、revert、bisect 进行中的工作区一律不算完成，生成计划和执行前都复核。 |
+| target 里另设的 Cargo 编译目录完全不可见 | `CARGO_TARGET_DIR=target/xxx` 产生的目录不在已知子目录名单中，既不进报告也不进对账，约 4.9 GiB。 | 按 Cargo 写入的 CACHEDIR.TAG 识别，作为独立构建项列出。清理前复核同样要求该标记，通用的 CACHEDIR.TAG 不算。 |
+| 已合并 worktree 只处理构建子目录 | 目录和 Git 登记一直留着，`git worktree list` 越来越长。 | 增加只读提示，给出 `git worktree remove`，并列出会被一起删除的被忽略文件。刚创建的 worktree 没有自己的提交，看起来也是「已合并」，因此要求一天内没有写入。 |
+| 报告顺序固定 | 重复文件排第一，几十条 0 B 的提示占满开头，真正有空间的构建项排在后面。 | 有候选的部分排前，其余按大小。0 B 且有路径的提示折叠为一行，JSON 不变。 |
+
 ## 测试和交付
 
+- 1.2：`cargo test --offline` 通过 27 个单元测试和 11 个命令行集成测试，`cargo clippy --offline --all-targets -- -D warnings` 通过。以下为 1.0 的记录。
 - `cargo test --offline` 通过 23 个单元测试和 7 个命令行集成测试。覆盖文件元数据、克隆写时复制、缓存失效、权限、归档、真实 Git 跟踪规则、目录中的额外文件、历史兼容、脚本预演和同名冲突。
 - `cargo clippy --offline --all-targets -- -D warnings` 通过。已执行 `cargo fmt --all` 和发布构建。
 - 已验证 `~/bin/diskscan` 的真实路径及版本，发布文件与 release 构建一致。实际生成计划后运行 `bash -n` 和 `--dry-run`，1 组构建产物共 3 个子目录通过复核，移动目标数为 0。真实扫描使用了 `--no-history`。移动测试仅针对测试程序创建的临时目录。

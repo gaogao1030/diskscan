@@ -428,6 +428,158 @@ fn mainline_and_dirty_worktree_are_rechecked() {
     assert!(!bash(&h, &script).status.success());
 }
 #[test]
+fn detached_worktrees_and_nested_targets() {
+    let (_tmp, h) = sandbox();
+    let repo = h.join("repo");
+    fs::create_dir(&repo).unwrap();
+    let git = |p: &Path, args: &[&str]| {
+        let out = Command::new("/usr/bin/git")
+            .current_dir(p)
+            .env("HOME", &h)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "user.name=Test",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out.stderr);
+        String::from_utf8(out.stdout).unwrap()
+    };
+    git(&repo, &["init", "-q", "-b", "main"]);
+    fs::write(repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+    fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "base"]);
+    // Worktrees kept inside target/, as release and deploy scripts often do.
+    let detached = repo.join("target/deploy");
+    let feature = repo.join("target/feature");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            detached.to_str().unwrap(),
+        ],
+    );
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "feature",
+            feature.to_str().unwrap(),
+        ],
+    );
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86400);
+    fn age(p: &Path, t: std::time::SystemTime) {
+        if p.symlink_metadata().unwrap().is_dir() {
+            for e in fs::read_dir(p).unwrap() {
+                age(&e.unwrap().path(), t)
+            }
+        }
+        fs::File::open(p).unwrap().set_modified(t).unwrap()
+    }
+    let build = |d: &Path| {
+        for part in [".fingerprint", "deps"] {
+            fs::create_dir_all(d.join(part)).unwrap()
+        }
+        fs::write(d.join("object"), [42; 65536]).unwrap();
+        for f in ["object", "deps", ".fingerprint", ""] {
+            fs::File::open(d.join(f))
+                .unwrap()
+                .set_modified(past)
+                .unwrap()
+        }
+    };
+    // A separate CARGO_TARGET_DIR inside the main target directory.
+    let check = repo.join("target/check");
+    fs::create_dir_all(&check).unwrap();
+    fs::write(
+        check.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n",
+    )
+    .unwrap();
+    build(&check.join("debug"));
+    let release = detached.join("target/release");
+    build(&release);
+    age(&detached, past);
+    age(&feature, past);
+    // Created just now: no commits of its own, so it looks merged, but it is not idle.
+    let fresh = repo.join("target/fresh");
+    git(
+        &repo,
+        &["worktree", "add", "-q", "--detach", fresh.to_str().unwrap()],
+    );
+    let scan = |p: &str| {
+        json(
+            cli(&h)
+                .args([
+                    "--only",
+                    "build",
+                    "--projects",
+                    "repo",
+                    "--min-mb",
+                    "0",
+                    "--dormant-days",
+                    "0",
+                    "--script",
+                    p,
+                    "--json",
+                    "-",
+                ])
+                .output()
+                .unwrap(),
+        )
+    };
+    let r = scan("a.sh");
+    let rows = r["findings"].as_array().unwrap();
+    let find = |needle: &str| {
+        rows.iter()
+            .find(|f| f["title"].as_str().unwrap().contains(needle))
+            .unwrap_or_else(|| panic!("{needle}: {r}"))
+    };
+    let merged = find("已合并 worktree 的构建产物");
+    assert_eq!(merged["action"]["targets"], serde_json::json!([release]));
+    assert!(merged["reason"].as_str().unwrap().contains("分离 HEAD"));
+    let nested = find("target/check");
+    assert_eq!(nested["paths"], serde_json::json!([check.join("debug")]));
+    assert!(!nested["action"].is_null(), "{r}");
+    let hint = find("个已合并的 worktree");
+    assert!(hint["action"].is_null());
+    assert_eq!(
+        hint["paths"],
+        serde_json::json!([detached, feature]),
+        "{hint}"
+    );
+    let script = h.join("a.sh");
+    let ok = bash(&h, &script);
+    assert!(ok.status.success(), "{ok:?}");
+    // A rebase in progress also detaches HEAD; that worktree is not finished.
+    let dir = git(&detached, &["rev-parse", "--absolute-git-dir"]);
+    fs::create_dir(Path::new(dir.trim()).join("rebase-merge")).unwrap();
+    assert!(!bash(&h, &script).status.success());
+    let again = scan("b.sh");
+    assert!(
+        again["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| !f["title"]
+                .as_str()
+                .unwrap()
+                .contains("已合并 worktree 的构建产物")),
+        "{again}"
+    );
+    assert!(release.join("object").exists() && check.join("debug/object").exists());
+}
+#[test]
 fn advisory_items_never_become_cleanup_targets() {
     let (_tmp, h) = sandbox();
     let b = h.join("Downloads/database-backup.sql");

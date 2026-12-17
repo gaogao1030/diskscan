@@ -4,6 +4,14 @@
 
 **直接执行 `diskscan` 不会清理扫描对象。** 默认保存扫描历史和查重指纹。如果需要避免这两类写入，加 `--no-history --no-cache`。扫描会调用本机的系统和开发工具，这些工具仍可能维护自己的缓存。
 
+## 1.2 变化
+
+- 分离 HEAD 的 worktree（发版、部署脚本常用）在提交已进入本地 main、master 或 origin/main、origin/master 时，构建产物同样进入「已合并 worktree」组。rebase、merge、cherry-pick、revert、bisect 进行中的工作区不算完成，生成计划和执行前都会复核。
+- target 里另设的 Cargo 编译目录，例如 `CARGO_TARGET_DIR=target/check`，按 Cargo 写入的 CACHEDIR.TAG 识别，单独列出，归属于 target 所在的项目。
+- 已合并、没有改动、一天内没有写入且没有进程在用的 worktree，另给一条 `git worktree remove` 提示，并列出会被一起删除的被忽略文件，例如 `.env`。只作提示，不进入清理计划。套在其他 worktree 里的排在前面。
+- Rust 构建项显示最近编译日期。
+- 终端报告中，有清理候选的部分排在前面，其余按大小排列。不能单独腾出空间的条目折叠为一行，JSON 保留完整列表。
+
 ## 1.1 使用要点
 
 - 日常运行 `diskscan --quick`，检查系统、Docker、AI、备份和应用残留。可用 `--skip` 排除模块，不能同时使用 `--only`。快速模式不遍历整个家目录，不执行查重或构建扫描。
@@ -65,7 +73,7 @@ bash ~/cleanup.sh --dry-run
 |---|---|
 | `dup` | 按文件大小分组，排除硬链接，识别 APFS 同一数据流，比较头尾与完整 SHA-256。限制移动范围，保护项目、应用、数据库和媒体库。 |
 | `archive` | 核对同名目录中的 ZIP、tar 及常见压缩格式，也尝试系统支持的 7z、RAR。拒绝路径越界、加密、链接、特殊成员和多对一匹配。单个包最大 8 GiB，普通成员合计最大 16 GiB，最多约 10 万个成员，设有 45 秒核对时间限制。 |
-| `build` | Rust、前端、CMake、Gradle、Python、Rails、Xcode、CocoaPods 等。包含 Git 登记的附属 worktree，只建议移动识别出的 Cargo 子目录，始终保留 target 根目录。 |
+| `build` | Rust、前端、CMake、Gradle、Python、Rails、Xcode、CocoaPods 等。包含 Git 登记的附属 worktree 和 target 里另设的 Cargo 编译目录，只建议移动识别出的 Cargo 子目录，始终保留 target 根目录。已合并的 worktree 本身只给出 Git 移除提示。 |
 | `cache` | npm、pip、uv、bun、pnpm、Yarn、Go、Cargo、Homebrew、conda、Playwright、Xcode、部分模型缓存及其他大型缓存。 |
 | `tmp` | 当前用户的 macOS 临时目录。检查最近改动与进程占用，按来源分组。 |
 | `apps` | 应用版本、代码签名副本、可能的残留、大型数据、Chrome 网站存储、长期未用应用、模拟器设备与运行时。 |

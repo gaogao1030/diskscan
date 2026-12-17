@@ -395,22 +395,34 @@ fn display(opt: &Options, r: &Report, prev: Option<&Report>) {
             )
         }
     }
-    for (key, title) in SECTIONS {
-        let fs: Vec<_> = r.findings.iter().filter(|f| f.section == key).collect();
-        if fs.is_empty() {
-            continue;
-        }
-        let eligible = fs
-            .iter()
-            .filter(|f| f.action.is_some())
-            .map(|f| f.size)
-            .sum::<u64>();
+    // Sections with cleanup candidates first, then by reported size; ties keep the fixed order.
+    let mut groups: Vec<_> = SECTIONS
+        .iter()
+        .map(|(key, title)| {
+            let fs: Vec<_> = r.findings.iter().filter(|f| f.section == *key).collect();
+            let eligible: u64 = fs
+                .iter()
+                .filter(|f| f.action.is_some())
+                .map(|f| f.size)
+                .sum();
+            let total: u64 = fs.iter().map(|f| f.size).sum();
+            (title, fs, eligible, total)
+        })
+        .filter(|(_, fs, _, _)| !fs.is_empty())
+        .collect();
+    groups.sort_by_key(|(_, _, eligible, total)| std::cmp::Reverse((*eligible, *total)));
+    for (title, fs, eligible, _) in groups {
         let extra = if eligible > 0 {
             format!("  ·  候选约 {}", human(eligible))
         } else {
             String::new()
         };
         println!("\n━━ {title}  ·  {} 项{extra}", fs.len());
+        // Path-bearing advice that frees nothing (e.g. duplicates whose copies are all kept)
+        // is folded into one line; the JSON keeps every entry.
+        let (fs, empty): (Vec<_>, Vec<_>) = fs
+            .into_iter()
+            .partition(|f| f.size > 0 || f.paths.is_empty() || f.action.is_some());
         for f in fs.iter().take(opt.top) {
             println!(
                 "  {}  {:>11}  {}",
@@ -459,6 +471,12 @@ fn display(opt: &Options, r: &Report, prev: Option<&Report>) {
         }
         if fs.len() > opt.top {
             println!("  另有 {} 项，使用 --top 展开", fs.len() - opt.top)
+        }
+        if !empty.is_empty() {
+            println!(
+                "  另有 {} 项不能单独腾出空间，完整列表见 --json",
+                empty.len()
+            )
         }
     }
     if let Some(c) = &r.coverage {

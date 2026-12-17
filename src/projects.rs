@@ -95,9 +95,10 @@ fn worktrees(p: &Path) -> Option<Vec<Worktree>> {
     (!trees.is_empty()).then_some(trees)
 }
 // Only a mainline reference is evidence of integration. No network calls.
+// A detached HEAD (common for worktrees reused by deploy or release scripts) qualifies
+// the same way: the commit itself must be reachable from a mainline reference.
 fn merged(w: &Worktree) -> Option<String> {
-    if w.branch.is_empty()
-        || matches!(w.branch.as_str(), "main" | "master")
+    if matches!(w.branch.as_str(), "main" | "master")
         || !matches!(w.head.len(), 40 | 64)
         || !w.head.bytes().all(|b| b.is_ascii_hexdigit())
     {
@@ -156,6 +157,35 @@ fn clean_tree(root: &Path) -> bool {
     )
     .is_some_and(|x| x.is_empty())
 }
+// Rebase, merge, cherry-pick and bisect leave HEAD detached while the work is unfinished.
+// Treat an unreadable Git directory the same way.
+fn in_progress(root: &Path) -> bool {
+    let Some(dir) = git(root, &["rev-parse", "--absolute-git-dir"]) else {
+        return true;
+    };
+    let dir = Path::new(dir.trim());
+    !dir.is_absolute()
+        || [
+            "rebase-merge",
+            "rebase-apply",
+            "MERGE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "BISECT_LOG",
+        ]
+        .iter()
+        .any(|n| dir.join(n).symlink_metadata().is_ok())
+}
+fn settled(root: &Path) -> bool {
+    clean_tree(root) && !in_progress(root)
+}
+fn label(branch: &str, head: &str) -> String {
+    if branch.is_empty() {
+        format!("分离 HEAD {}", head.get(..7).unwrap_or(head))
+    } else {
+        branch.to_owned()
+    }
+}
 impl Guard {
     pub fn valid(&self, snap: &crate::system::Snapshot) -> bool {
         match self {
@@ -175,7 +205,7 @@ impl Guard {
                                 && merged(w).as_ref() == Some(base)
                         })
                     })
-                    && clean_tree(root)
+                    && settled(root)
             }
             Self::Dormant {
                 project,
@@ -282,6 +312,11 @@ impl Index {
                 continue;
             }
             if let Some(kind) = classify(path, |n| names.contains(n)) {
+                if kind == RUST {
+                    for nested in nested_targets(path) {
+                        self.artifacts.insert(nested, RUST);
+                    }
+                }
                 self.artifacts.insert(path.clone(), kind);
             } else if depth > 0 && !prune(name(path)) {
                 self.walk(path, depth - 1)
@@ -383,38 +418,57 @@ fn classify(p: &Path, has: impl Fn(&str) -> bool) -> Option<&'static str> {
         _ => return None,
     })
 }
+const PROFILES: &[&str] = &[
+    "debug",
+    "release",
+    "doc",
+    "package",
+    "tmp",
+    "nextest",
+    "llvm-cov-target",
+    "criterion",
+];
+const TRIPLES: &[&str] = &[
+    "aarch64-unknown-linux-musl",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "x86_64-pc-windows-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "wasm32-unknown-unknown",
+    "wasm32-wasip1",
+];
+// The tag Cargo writes into every target directory, including one chosen with CARGO_TARGET_DIR.
+fn cargo_tag(p: &Path) -> bool {
+    let text = read_text(&p.join("CACHEDIR.TAG"), 512);
+    text.starts_with("Signature: 8a477f597d28d172789f06886806bc55")
+        && text.contains("created by cargo")
+}
+// Separate Cargo target directories kept inside a target directory,
+// e.g. CARGO_TARGET_DIR=target/check. They are reported on their own.
+fn nested_targets(target: &Path) -> Vec<PathBuf> {
+    dirs(target)
+        .into_iter()
+        .filter(|q| {
+            !PROFILES.contains(&name(q))
+                && !TRIPLES.contains(&name(q))
+                && !q.join(".git").try_exists().unwrap_or(true)
+                && cargo_tag(q)
+        })
+        .collect()
+}
 fn cargo_parts(p: &Path) -> Vec<PathBuf> {
     let mut parts = vec![];
     for q in dirs(p) {
         if q.join(".git").try_exists().unwrap_or(true) {
             continue;
         }
-        if matches!(
-            name(&q),
-            "debug"
-                | "release"
-                | "doc"
-                | "package"
-                | "tmp"
-                | "nextest"
-                | "llvm-cov-target"
-                | "criterion"
-        ) {
+        if PROFILES.contains(&name(&q)) {
             parts.push(q);
-        } else if matches!(
-            name(&q),
-            "aarch64-unknown-linux-musl"
-                | "aarch64-unknown-linux-gnu"
-                | "x86_64-unknown-linux-gnu"
-                | "x86_64-unknown-linux-musl"
-                | "x86_64-pc-windows-gnu"
-                | "x86_64-pc-windows-msvc"
-                | "aarch64-pc-windows-msvc"
-                | "x86_64-apple-darwin"
-                | "aarch64-apple-darwin"
-                | "wasm32-unknown-unknown"
-                | "wasm32-wasip1"
-        ) {
+        } else if TRIPLES.contains(&name(&q)) {
             for profile in ["debug", "release"] {
                 let d = q.join(profile);
                 if real_dir(&d)
@@ -433,10 +487,11 @@ pub fn build_allowed(p: &Path) -> bool {
     let Some(parent) = p.parent() else {
         return false;
     };
+    // The nearest target directory wins, whether it is named target or carries Cargo's tag.
     if let Some(parent) = [Some(parent), parent.parent()]
         .into_iter()
         .flatten()
-        .find(|d| name(d) == "target")
+        .find(|d| name(d) == "target" || cargo_tag(d))
     {
         return cargo_parts(parent).contains(&p.to_owned())
             && parent.parent().is_some_and(|r| {
@@ -455,7 +510,13 @@ pub fn builds(s: &mut Scan, idx: &Index) {
         if s.opt.wants("xcode") && kind.starts_with("Xcode ") {
             continue;
         }
-        let Some(proj) = dir.parent() else { continue };
+        let Some(parent) = dir.parent() else { continue };
+        // A separate target directory inside target/ belongs to the project that owns target/.
+        let proj = if idx.artifacts.get(parent) == Some(&RUST) {
+            parent.parent().unwrap_or(parent)
+        } else {
+            parent
+        };
         let paths = if kind == RUST {
             cargo_parts(dir)
         } else {
@@ -468,7 +529,15 @@ pub fn builds(s: &mut Scan, idx: &Index) {
         if size < s.opt.min {
             continue;
         }
-        let status = git(proj, &["ls-files", "-z", "--", name(dir)]);
+        let Some(rel) = dir.strip_prefix(proj).ok().and_then(Path::to_str) else {
+            continue;
+        };
+        let status = git(proj, &["ls-files", "-z", "--", rel]);
+        let built = paths
+            .iter()
+            .map(|p| s.inv.stats(p).latest)
+            .max()
+            .unwrap_or(0);
         if status.as_ref().is_some_and(|v| !v.is_empty()) {
             continue;
         }
@@ -493,14 +562,17 @@ pub fn builds(s: &mut Scan, idx: &Index) {
             })
             .unwrap_or_else(|| proj.to_owned());
         if kind == RUST {
+            if built > 0 {
+                reason.push_str(&format!("，最近编译于 {}", date(built)));
+            }
             reason.push_str("，保留 target 根目录、未知文件和 worktree");
             if checked && let Some(w) = linked {
                 if s.snap.cwd.values().any(|p| p.starts_with(&w.path)) {
                     reason.push_str("，有进程在此工作区运行")
-                } else if !clean_tree(&w.path) {
-                    reason.push_str("，工作区有改动或 Git 状态不可用")
+                } else if !settled(&w.path) {
+                    reason.push_str("，工作区有改动、Git 操作未完成或状态不可用")
                 } else if let Some(base) = merged(w) {
-                    if paths.iter().any(|p| s.now - s.inv.stats(p).latest < 7200) {
+                    if s.now - built < 7200 {
                         reason.push_str("，两小时内有构建")
                     } else {
                         let guard = Guard::Merged {
@@ -583,23 +655,32 @@ pub fn builds(s: &mut Scan, idx: &Index) {
         if u.alloc < s.opt.min {
             continue;
         }
+        let detached = branches
+            .iter()
+            .any(|g| matches!(g, Guard::Merged { branch, .. } if branch.is_empty()));
+        let mut reason = format!(
+            "按本地 Git 记录，以下主分支包含对应提交 {}。仅选中构建子目录，分配空间 {}",
+            branches
+                .iter()
+                .filter_map(|g| match g {
+                    Guard::Merged {
+                        branch, base, head, ..
+                    } => Some(format!("{base}（{}）", label(branch, head))),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("、"),
+            human(u.alloc)
+        );
+        if detached {
+            reason.push_str("。分离 HEAD 的工作区常由发版或部署脚本反复使用，移走后下次会从头编译");
+        }
         let mut f = Finding::new(
             "build",
             format!("{} 已合并 worktree 的构建产物", name(&main)),
             u.estimate,
             Review,
-            format!(
-                "按本地 Git 记录，以下主分支包含对应提交 {}。仅选中构建子目录，分配空间 {}",
-                branches
-                    .iter()
-                    .filter_map(|g| match g {
-                        Guard::Merged { branch, base, .. } => Some(format!("{base}（{branch}）")),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("、"),
-                human(u.alloc)
-            ),
+            reason,
             paths,
         )
         .trash(Kind::Build)
@@ -609,6 +690,100 @@ pub fn builds(s: &mut Scan, idx: &Index) {
         if !u.complete {
             f.block("目录读取不完整")
         }
+        s.add(f)
+    }
+    worktrees_done(s, idx);
+}
+// Merged, clean and idle worktrees. Their build output is handled above; the checkout itself
+// can be removed with Git. Advice only: Git also deletes ignored files such as .env or local data.
+fn worktrees_done(s: &mut Scan, idx: &Index) {
+    if idx.incomplete {
+        return;
+    }
+    let mut done = BTreeMap::<PathBuf, Vec<(PathBuf, Vec<String>)>>::new();
+    for (path, w) in &idx.work {
+        if s.snap.cwd.values().any(|p| p.starts_with(path))
+            || s.snap.busy(path)
+            || !settled(path)
+            || merged(w).is_none()
+        {
+            continue;
+        }
+        // A freshly created worktree has no commits of its own and therefore looks merged.
+        // Only suggest removal after a full day without any change, builds included.
+        let st = s.inv.stats(path);
+        if st.incomplete || st.latest == 0 || s.now - st.latest < 86400 {
+            continue;
+        }
+        let Some(ignored) = git(
+            path,
+            &[
+                "status",
+                "--porcelain",
+                "--ignored=matching",
+                "--untracked-files=normal",
+                "-z",
+            ],
+        ) else {
+            continue;
+        };
+        let extra = ignored
+            .split('\0')
+            .filter_map(|e| e.strip_prefix("!! "))
+            .map(|r| r.trim_end_matches('/'))
+            .filter(|r| {
+                let p = path.join(r);
+                name(&p) != ".DS_Store"
+                    && !idx.artifacts.contains_key(&p)
+                    && !idx.work.contains_key(&p)
+            })
+            .map(str::to_owned)
+            .collect();
+        done.entry(w.main.clone())
+            .or_default()
+            .push((path.clone(), extra));
+    }
+    for (main, mut rows) in done {
+        // Nested worktrees first: removing the outer one would leave the inner registration stale.
+        rows.sort_by_key(|(p, _)| std::cmp::Reverse(p.components().count()));
+        let paths: Vec<PathBuf> = rows.iter().map(|(p, _)| p.clone()).collect();
+        let outer: Vec<PathBuf> = paths
+            .iter()
+            .filter(|p| !paths.iter().any(|q| q != *p && p.starts_with(q)))
+            .cloned()
+            .collect();
+        let size = s.total(&outer);
+        if size < s.opt.min {
+            continue;
+        }
+        let extra: BTreeSet<&str> = rows
+            .iter()
+            .flat_map(|(_, e)| e.iter().map(String::as_str))
+            .collect();
+        let mut reason = "提交已进入主分支，工作区没有改动，一天内没有写入，也没有进程在用。目录本身可以移除，分支保留；Git 会一并删除其中被忽略的文件，包括构建产物".to_owned();
+        if !extra.is_empty() {
+            let shown: Vec<_> = extra.iter().take(3).copied().collect();
+            reason.push_str(&format!(
+                "，以及 {}{}，请先确认",
+                shown.join("、"),
+                if extra.len() > 3 { " 等" } else { "" }
+            ));
+        }
+        if outer.len() < paths.len() {
+            reason.push_str("。套在里面的 worktree 已排在前面，请按顺序移除");
+        }
+        let f = Finding::new(
+            "build",
+            format!("{} 有 {} 个已合并的 worktree", name(&main), paths.len()),
+            size,
+            Info,
+            reason,
+            paths,
+        )
+        .hint(format!(
+            "git -C {} worktree remove <路径>",
+            short(&s.opt.home, &main)
+        ));
         s.add(f)
     }
 }
@@ -729,6 +904,31 @@ mod tests {
         fs::write(p.join("private.txt"), b"mine").unwrap();
         assert_eq!(cargo_parts(&p), vec![p.join("debug")]);
         assert!(!build_allowed(&p))
+    }
+    #[test]
+    fn nested_target_needs_cargo_tag() {
+        let t = tempfile::tempdir().unwrap();
+        // Tags are read without following symlinks, and the temp dir sits under the /var link.
+        let target = t.path().canonicalize().unwrap().join("target");
+        let generic = "Signature: 8a477f597d28d172789f06886806bc55\n";
+        let cargo = format!("{generic}# This file is a cache directory tag created by cargo.\n");
+        for (dir, tag) in [
+            ("check", Some(cargo.as_str())),
+            ("other", None),
+            ("generic", Some(generic)),
+        ] {
+            fs::create_dir_all(target.join(dir).join("debug")).unwrap();
+            if let Some(tag) = tag {
+                fs::write(target.join(dir).join("CACHEDIR.TAG"), tag).unwrap()
+            }
+        }
+        fs::create_dir_all(target.join("wt/.git")).unwrap();
+        fs::write(target.join("wt/CACHEDIR.TAG"), &cargo).unwrap();
+        assert_eq!(nested_targets(&target), vec![target.join("check")]);
+        assert!(build_allowed(&target.join("check/debug")));
+        assert!(!build_allowed(&target.join("other/debug")));
+        assert!(!build_allowed(&target.join("generic/debug")));
+        assert!(!build_allowed(&target.join("check")));
     }
     #[test]
     fn pins() {
