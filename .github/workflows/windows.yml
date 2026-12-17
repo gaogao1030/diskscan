@@ -32,12 +32,13 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: 编译发布版
         run: cargo build --locked --release
+      # The whole-drive overview takes 7 to 26 minutes on these runners, so pushes skip it.
       - name: 在 CI 机器上只读扫描并预演清理计划
         run: |
           $exe = ".\target\release\diskscan.exe"
           & $exe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $exe -v --plan plan.json --json scan.json
+          & $exe -v --skip cover --plan plan.json --json scan.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # 1 means some items did not pass re-validation (for example a running program); that is expected here.
           & $exe --apply plan.json --dry-run

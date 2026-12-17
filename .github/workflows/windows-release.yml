@@ -1,0 +1,74 @@
+name: windows-release
+
+# Pushing a tag such as windows-v0.1.0 builds the Windows version and publishes a GitHub Release.
+on:
+  push:
+    tags: ["windows-v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: windows
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: 更新 Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+      - name: 核对版本号
+        run: |
+          $tag = "${{ github.ref_name }}".Substring("windows-v".Length)
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ($tag -ne $ver) { Write-Error "标签 $tag 和 Cargo.toml 的版本 $ver 不一致"; exit 1 }
+          "VERSION=$ver" >> $env:GITHUB_ENV
+      - name: 测试
+        run: cargo test --locked
+      - name: 编译
+        run: cargo build --locked --release
+      - name: 打包
+        run: |
+          $name = "diskscan-$env:VERSION-windows-x86_64"
+          New-Item -ItemType Directory "dist/$name" | Out-Null
+          Copy-Item target/release/diskscan.exe, README.md "dist/$name/"
+          Compress-Archive -Path "dist/$name/*" -DestinationPath "dist/$name.zip"
+          Copy-Item target/release/diskscan.exe dist/diskscan.exe
+          Get-FileHash "dist/$name.zip", dist/diskscan.exe -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
+            Set-Content dist/SHA256SUMS.txt
+          "PACKAGE=$name" >> $env:GITHUB_ENV
+          & target/release/diskscan.exe --version
+      - name: 发布
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $sums = Get-Content dist/SHA256SUMS.txt -Raw
+          $notes = @"
+          diskscan Windows 版 $env:VERSION：扫描系统盘占用，生成可复核的清理计划。
+
+          **下载**：直接用 ``diskscan.exe``，或下载 zip（附说明文档）。程序没有代码签名，第一次运行时 Windows SmartScreen 可能提示「未知发布者」，点「更多信息 → 仍要运行」。
+
+          **用法**
+          ``````
+          diskscan -v                             只读扫描，显示报告
+          diskscan --plan plan.json               写出清理计划
+          diskscan --apply plan.json --dry-run    只复核，不做改动
+          diskscan --apply plan.json              逐项确认后清理
+          ``````
+          要完整检查系统位置，在「以管理员身份运行」的终端里执行。详细说明见 [windows/README.md](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/windows/README.md)。
+
+          **SHA-256**
+          ``````
+          $sums
+          ``````
+          "@
+          Set-Content -Path dist/notes.md -Value $notes
+          # PowerShell does not expand wildcards for native commands, so every asset is named.
+          gh release create "${{ github.ref_name }}" "dist/$env:PACKAGE.zip" dist/diskscan.exe dist/SHA256SUMS.txt `
+            --title "Windows 版 $env:VERSION" --notes-file dist/notes.md

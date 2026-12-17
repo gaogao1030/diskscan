@@ -142,9 +142,9 @@ struct Node {
     unreadable: bool,
 }
 // Sizes of every directory of at least `keep` bytes below root (root itself always included).
-// One thread, depth first, in listing order. Reading many directories at once was about three
-// times slower on a cold cloud disk (scattered reads defeat read-ahead and hit IOPS limits).
-// No recursion, so deep trees cannot exhaust the stack.
+// One thread, depth first, in listing order, without recursion so deep trees cannot exhaust
+// the stack. A multi-threaded version showed no clear gain: on GitHub's Windows runners the same
+// walk took between 411 s and 1545 s from run to run, so the simpler form is kept.
 pub fn tree(root: &Path, keep: u64) -> Tree {
     let mut nodes = vec![Node {
         path: root.to_owned(),

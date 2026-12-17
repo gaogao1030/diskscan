@@ -17,7 +17,7 @@ diskscan --only temp,cache --min-mb 50    # 只看部分内容
 diskscan --skip cover                     # 跳过全盘统计，很快出结果
 ```
 
-全盘统计（`cover`）要把系统盘每个目录读一遍。刚开机或在云盘上，可能要几分钟；之后再扫会快很多。加 `-v` 可以看到各部分耗时。
+全盘统计（`cover`）要把系统盘每个目录读一遍，其余部分通常几秒就完成。在 GitHub Actions 的 Windows 机器上（约 160 GiB、装满开发工具的慢速云盘）实测要 7 到 26 分钟；普通电脑的本地固态硬盘会快得多，第二次扫描也会因为系统缓存而变快。加 `-v` 可以看到各部分耗时。
 
 Windows 临时文件夹、系统转储、Windows 更新缓存等位置需要管理员身份才能读取。要完整检查，在「以管理员身份运行」的终端里执行。
 
@@ -47,7 +47,19 @@ pnpm 存储、Cargo 注册表、Maven 本地仓库、Rust 工具链和 conda 包
 
 ## 下载和编译
 
-每次推送 `windows/` 下的改动，GitHub Actions 都会在 Windows 机器上运行测试、编译发布版，并在那台机器上只读扫描、预演清理计划。编好的 `diskscan.exe` 在对应运行记录的 Artifacts 里下载。
+正式版本在仓库的 [Releases](https://github.com/gaogao1030/diskscan/releases) 页面，标题是「Windows 版 x.y.z」，直接下载 `diskscan.exe` 即可，不用登录。程序没有代码签名，第一次运行时 SmartScreen 可能提示「未知发布者」，点「更多信息 → 仍要运行」。附带的 `SHA256SUMS.txt` 可用来核对下载的文件：
+
+```powershell
+Get-FileHash .\diskscan.exe -Algorithm SHA256
+```
+
+每次推送 `windows/` 下的改动，GitHub Actions 都会在 Windows 机器上运行测试、编译，并在那台机器上只读扫描、预演清理计划。那次运行编出的 `diskscan.exe` 在运行记录的 Artifacts 里，需要登录 GitHub 才能下载，保留 90 天。
+
+发布新版本：把 `windows/Cargo.toml` 的 `version` 改成新版本号并提交，再推送同名标签，GitHub Actions 会测试、编译并创建 Release。
+
+```sh
+git tag windows-v0.1.1 && git push origin windows-v0.1.1
+```
 
 自己编译需要 Rust 1.88 或更高版本：
 
